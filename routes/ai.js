@@ -62,13 +62,15 @@ router.post('/quest-plan', async (req, res, next) => {
     const objective = await Objective.findOne({ _id: req.body.objectiveId, userId: req.userId }).lean();
     if (!objective) return res.status(404).json({ error: 'Objective not found' });
 
-    if (!process.env.OPENAI_API_KEY) {
-      return res.json({ source: 'fallback', quests: fallbackPlan(objective) });
-    }
-
-    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    const response = await client.chat.completions.create({
-      model: process.env.OPENAI_MODEL || 'gpt-4.1-mini',
+    const providers=[];
+    if(process.env.OPENAI_API_KEY)providers.push(['openai',process.env.OPENAI_API_KEY,process.env.OPENAI_MODEL||'gpt-4.1-mini']);
+    if(process.env.AI_DEEPSEEK_FALLBACK_ENABLED==='true'&&process.env.DEEPSEEK_API_KEY)
+      providers.push(['deepseek',process.env.DEEPSEEK_API_KEY,process.env.DEEPSEEK_MODEL||'deepseek-flash']);
+    for(const [source,apiKey,model] of providers){
+      try{
+        const client=new OpenAI({apiKey,maxRetries:0,timeout:10000,baseURL:source==='deepseek'?'https://api.deepseek.com':'https://api.openai.com/v1'});
+        const response = await client.chat.completions.create({
+      model,...(source==='deepseek'?{thinking:{type:'disabled'}}:{}),
       temperature: 0.4,
       messages: [
         {
@@ -91,9 +93,18 @@ router.post('/quest-plan', async (req, res, next) => {
       ],
     });
 
-    const text = response.choices?.[0]?.message?.content || '';
-    const quests = parseJsonArray(text) || fallbackPlan(objective);
-    res.json({ source: 'openai', quests });
+        const choice=response.choices?.[0];
+        if(choice?.message?.refusal||choice?.finish_reason==='content_filter')return res.status(422).json({error:'Unsupported request'});
+        const quests=choice?.finish_reason==='stop'&&parseJsonArray(choice.message.content);
+        const usable=s=>typeof s==='string'&&s.trim().length>0;
+        if(quests?.length&&quests.length<=12&&quests.every(q=>usable(q?.title)&&usable(q.body)&&
+          ['note','todo','mission','reflection','plan'].includes(q.type)&&Array.isArray(q.steps)&&q.steps.length&&
+          q.steps.every(s=>usable(s?.title)&&s.done===false)))return res.json({source,quests});
+      }catch(e){
+        if(e.status===400||e.status===403||e.status===422)throw e;
+      }
+    }
+    res.json({source:'fallback',quests:fallbackPlan(objective)});
   } catch (error) {
     next(error);
   }
